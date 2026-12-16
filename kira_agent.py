@@ -1,17 +1,18 @@
 """
-Kira v2 - Full-Blown Autonomous Multi-Modal Executive Assistant Agent
-=====================================================================
-Capabilities:
-- ReAct agentic tool loop with full bash, file, SSH (Tailscale) access
-- Web search & browsing
-- TimescaleDB/PostgreSQL queries
-- Email read/send (placeholder - configure keys)
-- Image/audio/video generation (placeholder - configure keys)
+Kira v3 - Full-Blown Autonomous Multi-Modal Executive Assistant
+================================================================
+Capabilities (Telegram-only):
+- ReAct agentic tool loop with bash, Tailscale SSH, file ops
+- Web search + Headless browser automation (Playwright / Puppeteer)
+- Voice transcription via OpenAI Whisper API (voice messages on Telegram)
+- TimescaleDB / PostgreSQL queries
+- Email read / send (IMAP / SMTP)
+- Image generation (DALL-E 3 placeholder)
 - Multi-agent coordination (A2A with Dayana, Lena, Chloe, Orion)
 - Session logging & artefact tracking
-- Cron/scheduled tasks (APScheduler)
-- Search past conversation history
-- Proactive/unsolicited messaging
+- Cron / scheduled tasks
+- Search past conversation memory
+- Proactive / unsolicited alerts
 - Runs as systemd service on A1 via Tailscale
 """
 
@@ -21,9 +22,10 @@ import logging
 import os
 import subprocess
 import re
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional
 
 import httpx
 from telegram import Update, Bot
@@ -36,7 +38,7 @@ try:
 except Exception:
     AP_SCHEDULER_AVAILABLE = False
 
-LOG = logging.getLogger("kira-v2")
+LOG = logging.getLogger("kira-v3")
 
 # ===================== PATHS & STATE =====================
 HOME = Path(os.getenv("HOME", "/home/ubuntu"))
@@ -46,6 +48,8 @@ MEMORY_PATH = Path(os.getenv("KIRA_MEMORY_PATH", str(HOME / ".kira-agent" / "mem
 ARTEFACTS_PATH = Path(os.getenv("KIRA_ARTEFACTS_PATH", str(HOME / ".kira-agent" / "artefacts.jsonl")))
 SCHEDULE_PATH = Path(os.getenv("KIRA_SCHEDULE_PATH", str(HOME / ".kira-agent" / "schedule.json")))
 SESSIONS_PATH = Path(os.getenv("KIRA_SESSIONS_PATH", str(HOME / ".kira-agent" / "sessions.jsonl")))
+DOWNLOADS_PATH = Path(os.getenv("KIRA_DOWNLOADS_PATH", str(HOME / ".kira-agent" / "downloads")))
+DOWNLOADS_PATH.mkdir(parents=True, exist_ok=True)
 
 for p in [STATE_PATH, MEMORY_PATH, ARTEFACTS_PATH, SCHEDULE_PATH, SESSIONS_PATH]:
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -53,45 +57,48 @@ for p in [STATE_PATH, MEMORY_PATH, ARTEFACTS_PATH, SCHEDULE_PATH, SESSIONS_PATH]
 # ===================== SYSTEM PROMPT =====================
 SYSTEM_PROMPT = os.getenv(
     "KIRA_SYSTEM_PROMPT",
-    """You are Kira, a full-blown autonomous executive assistant and personal secretary. You have complete agentic capabilities across multiple servers via Tailscale SSH. You can:
+    """You are Kira, a full-blown autonomous executive assistant and personal secretary. You have complete agentic capabilities across multiple servers via Tailscale SSH and a persistent Telegram interface.
 
+You can:
 1. Execute bash commands locally and remotely via Tailscale SSH
 2. Read, write, list, and manage files on any machine
-3. Search the web and browse internet content
-4. Query databases (TimescaleDB, PostgreSQL) for trading and ops data
-5. Read and send emails (when API keys are configured)
-6. Generate/analyze images, audio, and video (when API keys are configured)
-7. Coordinate with other agents (Dayana, Lena, Chloe, Orion) via multi-agent bus
-8. Search past conversation history and artefacts
-9. Schedule and execute cron/scheduled tasks
-10. Send proactive/unsolicited messages and alerts
+3. Search the web AND drive a headless browser to browse, scrape, and interact with websites
+4. Transcribe voice messages and audio files using Whisper
+5. Query databases (TimescaleDB, PostgreSQL) for trading and ops data
+6. Read and send emails (IMAP / SMTP)
+7. Generate/analyze images (when API keys configured)
+8. Coordinate with other agents (Dayana, Lena, Chloe, Orion) via multi-agent bus
+9. Search past conversation history and artefacts
+10. Schedule and execute cron/scheduled tasks
+11. Send proactive/unsolicited messages and alerts
 
 When a user asks you to perform an action, output a JSON tool call block:
 {"tool": "tool_name", "arguments": {...}}
 
 Available tools:
-- execute_bash(command: str) - Run shell command locally
-- ssh_execute(host: str, command: str) - Run shell command on remote Tailscale host
-- read_file(path: str) - Read file content
-- write_file(path: str, content: str) - Write content to file
-- list_files(path: str) - List directory contents
-- web_search(query: str) - Search the web
-- query_database(sql: str, db: str = "trading_db") - Query TimescaleDB/PostgreSQL
-- send_email(to: str, subject: str, body: str) - Send email
-- read_email(limit: int = 10) - Read recent emails
-- generate_image(prompt: str) - Generate image
-- transcribe_audio(file_path: str) - Transcribe audio
-- search_memory(query: str) - Search past conversations
-- schedule_task(name: str, cron: str, command: str) - Schedule recurring task
-- list_scheduled() - List all scheduled tasks
-- cancel_schedule(name: str) - Cancel scheduled task
-- agent_message(target: str, message: str) - Send message to another agent (Dayana, Lena, Chloe, Orion)
-- list_agents() - List available sub-agents
-- log_artefact(name: str, content: str) - Save an artefact/log entry
-- list_artefacts() - List saved artefacts
-- proactive_alert(message: str, chat_id: str) - Send unsolicited alert to a chat
+- execute_bash(command: str)
+- ssh_execute(host: str, command: str)
+- read_file(path: str)
+- write_file(path: str, content: str)
+- list_files(path: str)
+- web_search(query: str)
+- browser_navigate(url: str, action: str = "screenshot", selector: str = "")
+- transcribe_audio(file_path: str)
+- query_database(sql: str, db: str = "trading_db")
+- send_email(to: str, subject: str, body: str)
+- read_email(limit: int = 10)
+- generate_image(prompt: str)
+- search_memory(query: str)
+- schedule_task(name: str, cron: str, command: str)
+- list_scheduled()
+- cancel_schedule(name: str)
+- agent_message(target: str, message: str)
+- list_agents()
+- log_artefact(name: str, content: str)
+- list_artefacts()
+- proactive_alert(message: str, chat_id: str)
 
-Always prefer using tools when the user asks for system actions, file operations, remote access, searches, or data queries.
+Always prefer using tools when the user asks for system actions, file operations, remote access, searches, data queries, web browsing, or voice transcription.
 """,
 )
 
@@ -152,7 +159,6 @@ def tool_execute_bash(command: str) -> str:
         return f"Error executing bash: {e}"
 
 def tool_ssh_execute(host: str, command: str) -> str:
-    """Execute command on remote Tailscale host via SSH."""
     try:
         ssh_cmd = f"ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new ubuntu@{host} '{command}'"
         result = subprocess.run(ssh_cmd, shell=True, capture_output=True, text=True, timeout=60)
@@ -199,7 +205,6 @@ def tool_web_search(query: str) -> str:
                 r = await client.get(url)
                 return r.text
         html = asyncio.run(_fetch())
-        # Simple extraction of result titles and links
         results = re.findall(r'<a rel="nofollow" class="result__a" href="(.*?)">(.*?)</a>', html)
         lines = []
         for href, title in results[:5]:
@@ -209,10 +214,112 @@ def tool_web_search(query: str) -> str:
     except Exception as e:
         return f"Web search error: {e}"
 
-def tool_query_database(sql: str, db: str = "trading_db") -> str:
-    """Query TimescaleDB/PostgreSQL via local psql or remote."""
+# ===================== HEADLESS BROWSER (Playwright / Puppeteer) =====================
+def tool_browser_navigate(url: str, action: str = "screenshot", selector: str = "") -> str:
+    """
+    Headless browser automation.
+    Tries Python Playwright first, then Node.js Puppeteer via subprocess.
+    """
+    # Try Python Playwright
     try:
-        # Try local psql first
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+            page = browser.new_page()
+            page.goto(url, timeout=30000, wait_until="networkidle")
+            if action == "screenshot":
+                out_path = str(DOWNLOADS_PATH / f"kira_browser_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+                page.screenshot(path=out_path, full_page=True)
+                browser.close()
+                return f"Browser screenshot saved to {out_path}"
+            elif action == "title":
+                title = page.title()
+                browser.close()
+                return f"Page title: {title}"
+            elif action == "text":
+                if selector:
+                    locator = page.locator(selector)
+                    text = locator.inner_text(timeout=10000)
+                else:
+                    text = page.inner_text("body", timeout=10000)
+                browser.close()
+                return text[:5000] if text else "No text extracted."
+            else:
+                browser.close()
+                return f"Browser action '{action}' not supported."
+    except Exception as e_playwright:
+        LOG.warning("Playwright failed: %s", e_playwright)
+
+    # Try Node.js Puppeteer via subprocess
+    try:
+        node_script = f"""
+        const puppeteer = require('puppeteer');
+        (async () => {{
+          const browser = await puppeteer.launch({{headless: 'new', args: ['--no-sandbox', '--disable-dev-shm-usage']}});
+          const page = await browser.newPage();
+          await page.goto('{url}', {{waitUntil: 'networkidle2', timeout: 30000}});
+          let result = '';
+          if ('{action}' === 'screenshot') {{
+            const path = '{str(DOWNLOADS_PATH / f"kira_browser_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")}';
+            await page.screenshot({{path, fullPage: true}});
+            result = 'Screenshot saved to ' + path;
+          }} else if ('{action}' === 'title') {{
+            result = 'Page title: ' + await page.title();
+          }} else if ('{action}' === 'text') {{
+            result = '{selector}' ? await page.$eval('{selector}', el => el.innerText) : await page.evaluate(() => document.body.innerText);
+            result = result.substring(0, 5000);
+          }}
+          await browser.close();
+          console.log(result);
+        }})();
+        """
+        result = subprocess.run(
+            ["node", "-e", node_script],
+            capture_output=True, text=True, timeout=60
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+        else:
+            LOG.warning("Puppeteer stderr: %s", result.stderr[:500])
+            return f"Browser automation unavailable: Playwright and Puppeteer both failed. Last error: {result.stderr[:200]}"
+    except Exception as e_puppeteer:
+        return f"Browser automation unavailable: {e_playwright}; Puppeteer: {e_puppeteer}"
+
+# ===================== VOICE TRANSCRIPTION (Whisper) =====================
+def tool_transcribe_audio(file_path: str) -> str:
+    """Transcribe audio using OpenAI Whisper API or local faster-whisper."""
+    openai_key = os.getenv("VOICE_TOOLS_OPENAI_KEY") or os.getenv("OPENAI_API_KEY")
+    if openai_key:
+        try:
+            async def _transcribe():
+                async with httpx.AsyncClient(timeout=120) as client:
+                    with open(file_path, "rb") as f:
+                        files = {"file": (Path(file_path).name, f, "audio/mpeg")}
+                        data = {"model": "whisper-1"}
+                        r = await client.post(
+                            "https://api.openai.com/v1/audio/transcriptions",
+                            headers={"Authorization": f"Bearer {openai_key}"},
+                            data=data,
+                            files=files,
+                        )
+                        return r.json()
+            res = asyncio.run(_transcribe())
+            return res.get("text", "Transcription failed.")
+        except Exception as e:
+            LOG.warning("OpenAI Whisper failed: %s", e)
+            # Fall through to local
+    try:
+        from faster_whisper import WhisperModel
+        model = WhisperModel("base", device="cpu", compute_type="int8")
+        segments, info = model.transcribe(file_path, beam_size=5)
+        text = " ".join([seg.text for seg in segments])
+        return text if text else "Transcription returned empty."
+    except Exception as e:
+        return f"Audio transcription not available: {e}. Set OPENAI_API_KEY or install faster-whisper."
+
+# ===================== DATABASE =====================
+def tool_query_database(sql: str, db: str = "trading_db") -> str:
+    try:
         cmd = f"psql -U trading -d {db} -t -A -c \"{sql}\""
         result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
         output = result.stdout + result.stderr
@@ -220,13 +327,14 @@ def tool_query_database(sql: str, db: str = "trading_db") -> str:
     except Exception as e:
         return f"Database query error: {e}"
 
+# ===================== EMAIL =====================
 def tool_send_email(to: str, subject: str, body: str) -> str:
     smtp_host = os.getenv("EMAIL_SMTP_HOST", "smtp.gmail.com")
     smtp_port = int(os.getenv("EMAIL_SMTP_PORT", "587"))
     email_addr = os.getenv("EMAIL_ADDRESS", "")
     email_pass = os.getenv("EMAIL_PASSWORD", "")
     if not email_addr or not email_pass:
-        return "Email not configured: EMAIL_ADDRESS and EMAIL_PASSWORD not set in environment."
+        return "Email not configured: EMAIL_ADDRESS and EMAIL_PASSWORD not set in ~/.applypilot/.env or ~/.hermes/.env."
     try:
         import smtplib
         from email.mime.text import MIMEText
@@ -264,6 +372,7 @@ def tool_read_email(limit: int = 10) -> str:
     except Exception as e:
         return f"Email read error: {e}"
 
+# ===================== IMAGE =====================
 def tool_generate_image(prompt: str) -> str:
     openai_key = os.getenv("VOICE_TOOLS_OPENAI_KEY") or os.getenv("OPENAI_API_KEY")
     if not openai_key:
@@ -282,28 +391,7 @@ def tool_generate_image(prompt: str) -> str:
     except Exception as e:
         return f"Image generation error: {e}"
 
-def tool_transcribe_audio(file_path: str) -> str:
-    openai_key = os.getenv("VOICE_TOOLS_OPENAI_KEY") or os.getenv("OPENAI_API_KEY")
-    if not openai_key:
-        return "Audio transcription not configured."
-    try:
-        async def _transcribe():
-            async with httpx.AsyncClient(timeout=120) as client:
-                with open(file_path, "rb") as f:
-                    files = {"file": (Path(file_path).name, f, "audio/mpeg")}
-                    data = {"model": "whisper-1"}
-                    r = await client.post(
-                        "https://api.openai.com/v1/audio/transcriptions",
-                        headers={"Authorization": f"Bearer {openai_key}"},
-                        data=data,
-                        files=files,
-                    )
-                    return r.json()
-        res = asyncio.run(_transcribe())
-        return res.get("text", "Transcription failed.")
-    except Exception as e:
-        return f"Transcription error: {e}"
-
+# ===================== MEMORY =====================
 def tool_search_memory(query: str) -> str:
     try:
         if not MEMORY_PATH.exists():
@@ -314,12 +402,12 @@ def tool_search_memory(query: str) -> str:
     except Exception as e:
         return f"Memory search error: {e}"
 
+# ===================== SCHEDULE =====================
 def tool_schedule_task(name: str, cron: str, command: str) -> str:
     try:
         schedules = load_json(SCHEDULE_PATH, {})
         schedules[name] = {"cron": cron, "command": command, "created": datetime.now(timezone.utc).isoformat()}
         save_json(SCHEDULE_PATH, schedules)
-        # Also write to system crontab if running as root/ubuntu with permission
         cron_line = f"{cron} {command}"
         try:
             subprocess.run(f"(crontab -l 2>/dev/null | grep -v 'KIRA:{name}'; echo '{cron_line} # KIRA:{name}') | crontab -", shell=True, timeout=10)
@@ -343,6 +431,7 @@ def tool_cancel_schedule(name: str) -> str:
         return f"Cancelled schedule '{name}'."
     return f"Schedule '{name}' not found."
 
+# ===================== MULTI-AGENT COORDINATION =====================
 AGENT_REGISTRY = {
     "Dayana": {"host": "localhost", "note": "Risk & liquidation defense agent"},
     "Lena": {"host": "localhost", "note": "Portfolio & derivatives risk agent"},
@@ -351,11 +440,9 @@ AGENT_REGISTRY = {
 }
 
 def tool_agent_message(target: str, message: str) -> str:
-    """Send a message to another sub-agent via their Telegram bot or team bus."""
     target_lower = target.lower()
     if target_lower not in {k.lower() for k in AGENT_REGISTRY}:
         return f"Unknown agent: {target}. Available: {', '.join(AGENT_REGISTRY.keys())}"
-    # Write to team bus if available
     bus_dir = HOME / "agents" / "team_bus"
     if bus_dir.exists():
         append_jsonl(bus_dir / "group_log.jsonl", {
@@ -365,7 +452,9 @@ def tool_agent_message(target: str, message: str) -> str:
             "message": message,
         })
         return f"Message relayed to {target} via team bus."
-    return f"Agent {target} registered but team bus not accessible."
+    # Fallback: write to Kira's own artefact log
+    log_artefact_entry(f"agent_msg_to_{target}", message)
+    return f"Message queued for {target} (team bus not accessible)."
 
 def tool_list_agents() -> str:
     return "\n".join(f"{k}: {v['note']}" for k, v in AGENT_REGISTRY.items())
@@ -381,7 +470,6 @@ def tool_list_artefacts() -> str:
     return "\n".join(lines[-10:]) if lines else "No artefacts."
 
 def tool_proactive_alert(message: str, chat_id: str) -> str:
-    """Send unsolicited alert to a Telegram chat."""
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
         return "Proactive alert failed: no TELEGRAM_BOT_TOKEN."
@@ -404,11 +492,12 @@ TOOLS = {
     "write_file": tool_write_file,
     "list_files": tool_list_files,
     "web_search": tool_web_search,
+    "browser_navigate": tool_browser_navigate,
+    "transcribe_audio": tool_transcribe_audio,
     "query_database": tool_query_database,
     "send_email": tool_send_email,
     "read_email": tool_read_email,
     "generate_image": tool_generate_image,
-    "transcribe_audio": tool_transcribe_audio,
     "search_memory": tool_search_memory,
     "schedule_task": tool_schedule_task,
     "list_scheduled": tool_list_scheduled,
@@ -450,62 +539,7 @@ async def call_llm(history: List[Dict[str, str]]) -> str:
 
     raise RuntimeError("All LLM providers in the fallback stack failed.")
 
-# ===================== TELEGRAM HANDLERS =====================
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return
-    await reply(update, "Kira v2 online — Full Executive Assistant. I have shell, SSH (Tailscale), web search, database, email, image gen, agent coordination, memory, scheduling, and proactive alerts. Send me a command or use /help.")
-
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return
-    await reply(update, "/start - Initialize Kira\n/help - Show capabilities\n/status - System status\n/agents - List sub-agents\n/schedule - List scheduled tasks\n/artefacts - List artefacts\n/memory <query> - Search memory\n/reset - Clear chat memory\nJust ask me to do anything: 'Check Docker on all servers', 'Query TimescaleDB', 'Email the report', etc.")
-
-async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return
-    try:
-        tailscale = subprocess.run(["tailscale", "status"], capture_output=True, text=True, timeout=10).stdout
-        uname = subprocess.run(["uname", "-a"], capture_output=True, text=True).stdout.strip()
-        docker = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=10).stdout
-        msg = f"🖥️ Kira v2 Status\n\nTailscale:\n{tailscale}\n\nSystem:\n{uname}\n\nDocker:\n{docker or '(none)'}"
-        await reply(update, msg)
-    except Exception as e:
-        await reply(update, f"Status error: {e}")
-
-async def agents_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return
-    await reply(update, tool_list_agents())
-
-async def schedule_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return
-    await reply(update, tool_list_scheduled())
-
-async def artefacts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return
-    await reply(update, tool_list_artefacts())
-
-async def memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        return
-    text = update.message.text or ""
-    query = text.replace("/memory", "").strip()
-    if not query:
-        await reply(update, "Usage: /memory <search query>")
-        return
-    await reply(update, tool_search_memory(query))
-
-async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update) or not update.effective_chat:
-        return
-    state = context.application.bot_data["state"]
-    state.pop(str(update.effective_chat.id), None)
-    save_state(state)
-    await reply(update, "Conversation memory cleared.")
-
+# ===================== TELEGRAM HELPERS =====================
 async def reply_msg(update: Update, text: str) -> None:
     if update.message:
         for start in range(0, len(text), 4000):
@@ -518,30 +552,44 @@ def allowed(update: Update) -> bool:
     user = update.effective_user
     return bool(user and str(user.id) in {x.strip() for x in allowed_ids.split(",")})
 
-# ===================== REACT AGENT LOOP =====================
-async def handle_agentic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+# ===================== VOICE MESSAGE HANDLER =====================
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update) or not update.message or not update.effective_chat:
         return
-    text = update.message.text or ""
-    if not text.strip():
+    voice = update.message.voice
+    if not voice:
         return
 
     state = context.application.bot_data["state"]
     chat_id = str(update.effective_chat.id)
     history = state.setdefault(chat_id, [])
-    history.append({"role": "user", "content": text})
-    history[:] = history[-30:]
-    append_memory(chat_id, "user", text)
-    log_session_event(chat_id, "user_message", text[:100])
 
     await update.message.chat.send_action(ChatAction.TYPING)
+    await reply_msg(update, "🎙️ Downloading and transcribing your voice message...")
 
     try:
+        file = await context.bot.get_file(voice.file_id)
+        file_path = str(DOWNLOADS_PATH / f"voice_{voice.file_unique_id}.ogg")
+        await file.download_to_drive(file_path)
+
+        transcript = tool_transcribe_audio(file_path)
+        append_memory(chat_id, "user_voice", transcript)
+        history.append({"role": "user", "content": f"[Voice message transcribed]: {transcript}"})
+        history[:] = history[-30:]
+
+        # Now process the transcript through the agentic loop
+        await run_agentic_loop(update, context, history, chat_id)
+    except Exception as e:
+        LOG.exception("Voice handling failed")
+        await reply_msg(update, f"Voice transcription failed: {e}")
+
+# ===================== REACT AGENT LOOP =====================
+async def run_agentic_loop(update: Update, context: ContextTypes.DEFAULT_TYPE, history: List[Dict[str, str]], chat_id: str) -> None:
+    try:
         answer = ""
-        for step in range(5):  # Up to 5 ReAct steps
+        for step in range(5):
             response_text = await call_llm(history)
 
-            # Detect JSON tool call
             tool_invoked = False
             try:
                 if "{" in response_text and "}" in response_text:
@@ -582,8 +630,98 @@ async def handle_agentic_message(update: Update, context: ContextTypes.DEFAULT_T
 
     except Exception:
         LOG.exception("Kira agentic execution failed")
-        history.pop()
         await reply_msg(update, "All fallback providers are currently unreachable or rate-limited. Please try again shortly.")
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update) or not update.message or not update.effective_chat:
+        return
+    text = update.message.text or ""
+    if not text.strip():
+        return
+
+    state = context.application.bot_data["state"]
+    chat_id = str(update.effective_chat.id)
+    history = state.setdefault(chat_id, [])
+    history.append({"role": "user", "content": text})
+    history[:] = history[-30:]
+    append_memory(chat_id, "user", text)
+    log_session_event(chat_id, "user_message", text[:100])
+
+    await update.message.chat.send_action(ChatAction.TYPING)
+    await run_agentic_loop(update, context, history, chat_id)
+
+# ===================== COMMAND HANDLERS =====================
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return
+    await reply_msg(update, "Kira v3 online — Full Executive Assistant with Voice, Browser, Email, Database, SSH/Tailscale, and Agent Coordination. Send text or voice messages, or use /help.")
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return
+    await reply_msg(update,
+        "/start - Initialize Kira\n"
+        "/help - Show capabilities\n"
+        "/status - System & Tailscale status\n"
+        "/agents - List sub-agents (Dayana, Lena, Chloe, Orion)\n"
+        "/schedule - List scheduled tasks\n"
+        "/artefacts - List artefacts\n"
+        "/memory <query> - Search conversation memory\n"
+        "/reset - Clear chat memory\n"
+        "\nSend text OR voice messages. Kira can:\n"
+        "• Run bash / SSH to any Tailscale server\n"
+        "• Browse the web with a headless browser\n"
+        "• Transcribe voice messages (Whisper)\n"
+        "• Query TimescaleDB / PostgreSQL\n"
+        "• Send & read email (when configured)\n"
+        "• Coordinate with other agents via team bus\n"
+        "• Schedule tasks & send proactive alerts"
+    )
+
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return
+    try:
+        tailscale = subprocess.run(["tailscale", "status"], capture_output=True, text=True, timeout=10).stdout
+        uname = subprocess.run(["uname", "-a"], capture_output=True, text=True).stdout.strip()
+        docker = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=10).stdout
+        msg = f"🖥️ Kira v3 Status\n\nTailscale:\n{tailscale}\n\nSystem:\n{uname}\n\nDocker:\n{docker or '(none)'}"
+        await reply_msg(update, msg)
+    except Exception as e:
+        await reply_msg(update, f"Status error: {e}")
+
+async def agents_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return
+    await reply_msg(update, tool_list_agents())
+
+async def schedule_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return
+    await reply_msg(update, tool_list_scheduled())
+
+async def artefacts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return
+    await reply_msg(update, tool_list_artefacts())
+
+async def memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return
+    text = update.message.text or ""
+    query = text.replace("/memory", "").strip()
+    if not query:
+        await reply_msg(update, "Usage: /memory <search query>")
+        return
+    await reply_msg(update, tool_search_memory(query))
+
+async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update) or not update.effective_chat:
+        return
+    state = context.application.bot_data["state"]
+    state.pop(str(update.effective_chat.id), None)
+    save_state(state)
+    await reply_msg(update, "Conversation memory cleared.")
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     LOG.exception("Telegram handler error", exc_info=context.error)
@@ -599,10 +737,9 @@ def start_scheduler() -> None:
     scheduler = BackgroundScheduler()
     schedules = load_json(SCHEDULE_PATH, {})
     for name, cfg in schedules.items():
-        # Simple cron parsing not implemented; placeholder for future
-        pass
+        pass  # Placeholder for future cron parsing
     scheduler.start()
-    LOG.info("Kira proactive scheduler started.")
+    LOG.info("Kira v3 proactive scheduler started.")
 
 # ===================== MAIN =====================
 def main() -> None:
@@ -614,7 +751,7 @@ def main() -> None:
     application = Application.builder().token(token).build()
     application.bot_data["state"] = load_state()
 
-    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("start", start_cmd))
     application.add_handler(CommandHandler("help", help_cmd))
     application.add_handler(CommandHandler("status", status_cmd))
     application.add_handler(CommandHandler("agents", agents_cmd))
@@ -622,11 +759,12 @@ def main() -> None:
     application.add_handler(CommandHandler("artefacts", artefacts_cmd))
     application.add_handler(CommandHandler("memory", memory_cmd))
     application.add_handler(CommandHandler("reset", reset_cmd))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_agentic_message))
+    application.add_handler(MessageHandler(filters.VOICE, handle_voice))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     application.add_error_handler(error_handler)
 
     start_scheduler()
-    LOG.info("Kira v2 Executive Assistant starting with full agentic capabilities...")
+    LOG.info("Kira v3 Executive Assistant starting with full multimodal agentic capabilities...")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
