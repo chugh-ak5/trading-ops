@@ -2,8 +2,9 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 import httpx
 from telegram import Update
@@ -15,8 +16,46 @@ STATE_PATH = Path(os.getenv("KIRA_STATE_PATH", "/home/ubuntu/.kira-agent/state.j
 
 SYSTEM_PROMPT = os.getenv(
     "KIRA_SYSTEM_PROMPT",
-    "You are Kira, an expert, concise, and sharp quantitative trading and technical operations assistant. You help the user write code, analyze market data, manage risk, and operate infrastructure. You are powered by a multi-model fallback stack (Gemini -> NVIDIA -> OpenRouter -> Groq -> DeepSeek). Be precise and honest."
+    "You are Kira, an elite quantitative trading, systems engineering, and operations agent. "
+    "You have full agentic capabilities on this server. You can execute bash commands, read and write files, "
+    "query databases, and search the web using your tools when necessary. "
+    "When a user asks you to perform an action on the system, output a JSON tool call block in the format: "
+    "{\"tool\": \"tool_name\", \"arguments\": {...}}. Available tools: "
+    "1. execute_bash(command: str) -> runs shell command. "
+    "2. read_file(path: str) -> reads file content. "
+    "3. write_file(path: str, content: str) -> writes content to file. "
+    "If no tool is needed, respond directly with conversational text."
 )
+
+# --- AGENTIC TOOLS ---
+def tool_execute_bash(command: str) -> str:
+    try:
+        result = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=30)
+        output = result.stdout + result.stderr
+        return output.strip() or "Command executed successfully with no output."
+    except Exception as e:
+        return f"Error executing command: {e}"
+
+def tool_read_file(path: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except Exception as e:
+        return f"Error reading file: {e}"
+
+def tool_write_file(path: str, content: str) -> str:
+    try:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return f"Successfully wrote to {path}"
+    except Exception as e:
+        return f"Error writing file: {e}"
+
+TOOLS = {
+    "execute_bash": tool_execute_bash,
+    "read_file": tool_read_file,
+    "write_file": tool_write_file,
+}
 
 def load_state() -> Dict[str, List[Dict[str, str]]]:
     try:
@@ -44,10 +83,9 @@ async def reply(update: Update, text: str) -> None:
 
 async def call_llm(history: List[Dict[str, str]]) -> str:
     """Multi-provider fallback chain: Gemini -> NVIDIA -> OpenRouter -> Groq -> DeepSeek"""
-    
     messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
 
-    # 1. Gemini (Free Tier)
+    # 1. Gemini
     gemini_key = os.getenv("GEMINI_API_KEY")
     if gemini_key:
         try:
@@ -59,11 +97,10 @@ async def call_llm(history: List[Dict[str, str]]) -> str:
                 )
                 if res.status_code == 200:
                     return res.json()["choices"][0]["message"]["content"].strip()
-                LOG.warning("Gemini HTTP %s", res.status_code)
         except Exception as e:
             LOG.warning("Gemini failed: %s", e)
 
-    # 2. NVIDIA NIM (Free Tier)
+    # 2. NVIDIA NIM
     nvidia_key = os.getenv("NVIDIA_API_KEY")
     if nvidia_key:
         try:
@@ -75,11 +112,10 @@ async def call_llm(history: List[Dict[str, str]]) -> str:
                 )
                 if res.status_code == 200:
                     return res.json()["choices"][0]["message"]["content"].strip()
-                LOG.warning("NVIDIA NIM HTTP %s", res.status_code)
         except Exception as e:
             LOG.warning("NVIDIA NIM failed: %s", e)
 
-    # 3. OpenRouter (Free Tier)
+    # 3. OpenRouter
     or_key = os.getenv("OPENROUTER_API_KEY")
     if or_key:
         try:
@@ -95,11 +131,10 @@ async def call_llm(history: List[Dict[str, str]]) -> str:
                 )
                 if res.status_code == 200:
                     return res.json()["choices"][0]["message"]["content"].strip()
-                LOG.warning("OpenRouter HTTP %s", res.status_code)
         except Exception as e:
             LOG.warning("OpenRouter failed: %s", e)
 
-    # 4. Groq (Free Tier)
+    # 4. Groq
     groq_key = os.getenv("GROQ_API_KEY")
     if groq_key:
         try:
@@ -111,11 +146,10 @@ async def call_llm(history: List[Dict[str, str]]) -> str:
                 )
                 if res.status_code == 200:
                     return res.json()["choices"][0]["message"]["content"].strip()
-                LOG.warning("Groq HTTP %s", res.status_code)
         except Exception as e:
             LOG.warning("Groq failed: %s", e)
 
-    # 5. DeepSeek (Paid Fallback)
+    # 5. DeepSeek
     ds_key = os.getenv("DEEPSEEK_API_KEY")
     if ds_key:
         try:
@@ -127,7 +161,6 @@ async def call_llm(history: List[Dict[str, str]]) -> str:
                 )
                 if res.status_code == 200:
                     return res.json()["choices"][0]["message"]["content"].strip()
-                LOG.warning("DeepSeek HTTP %s", res.status_code)
         except Exception as e:
             LOG.warning("DeepSeek failed: %s", e)
 
@@ -135,7 +168,7 @@ async def call_llm(history: List[Dict[str, str]]) -> str:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if allowed(update):
-        await reply(update, "Kira online. Multi-model fallback stack active (Gemini -> NVIDIA -> OpenRouter -> Groq -> DeepSeek). Send me a message, or use /reset to clear memory.")
+        await reply(update, "Kira online (Agentic Mode). I have full tool access to shell commands, files, and ops pipelines, backed by your multi-model fallback stack.")
 
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update) or not update.effective_chat:
@@ -159,13 +192,52 @@ async def message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     
     await update.message.chat.send_action(ChatAction.TYPING)
     try:
-        answer = await call_llm(history)
+        # ReAct Agent Loop (up to 3 steps)
+        for _ in range(3):
+            response_text = await call_llm(history)
+            
+            # Check if model wants to call a tool
+            try:
+                # Look for JSON block in response
+                if "{" in response_text and "}" in response_text:
+                    start_idx = response_text.find("{")
+                    end_idx = response_text.rfind("}") + 1
+                    possible_json = response_text[start_idx:end_idx]
+                    data = json.loads(possible_json)
+                    
+                    if "tool" in data and data["tool"] in TOOLS:
+                        tool_name = data["tool"]
+                        args = data.get("arguments", {})
+                        
+                        # Notify user of tool execution
+                        await update.message.reply_text(f"⚙️ Running `{tool_name}`...")
+                        
+                        # Execute tool
+                        if isinstance(args, dict):
+                            tool_result = TOOLS[tool_name](**args)
+                        else:
+                            tool_result = TOOLS[tool_name](args)
+                            
+                        # Feed result back to model
+                        history.append({"role": "assistant", "content": response_text})
+                        history.append({"role": "user", "content": f"Tool execution result for {tool_name}:\n{tool_result}\nPlease summarize or continue."})
+                        continue
+            except Exception:
+                pass # Not a tool call, just regular response
+                
+            # Regular final answer
+            answer = response_text
+            break
+        else:
+            answer = "Completed maximum tool execution steps."
+
         history.append({"role": "assistant", "content": answer})
         history[:] = history[-20:]
         save_state(state)
         await reply(update, answer)
+        
     except Exception:
-        LOG.exception("All LLM providers failed")
+        LOG.exception("Agent execution failed")
         history.pop()
         await reply(update, "All fallback providers are currently unreachable or rate-limited. Please try again shortly.")
 
@@ -185,7 +257,7 @@ def main() -> None:
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message))
     application.add_error_handler(error)
     
-    LOG.info("Starting Kira agent with multi-provider fallback...")
+    LOG.info("Starting Agentic Kira with multi-provider fallback...")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
