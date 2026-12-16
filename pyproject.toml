@@ -17,6 +17,7 @@ dependencies = [
     "structlog>=24.1.0",
     "tenacity>=8.2.3",
     "click>=8.1.7",
+    "prometheus-client>=0.20.0",
 ]
 
 [project.optional-dependencies]
