@@ -72,8 +72,14 @@ You can:
 10. Schedule and execute cron/scheduled tasks
 11. Send proactive/unsolicited messages and alerts
 
-When a user asks you to perform an action, output a JSON tool call block:
-{"tool": "tool_name", "arguments": {...}}
+When a user asks you to perform an action, you MUST output exactly ONE JSON object and NOTHING ELSE in your entire message, using this EXACT format:
+{"tool": "tool_name", "arguments": {"param": "value"}}
+
+STRICT RULES:
+- NEVER output a tool call in any other format (no flat keys like {"tool": "x", "command": "y"}, no code fences, no extra text before or after the JSON).
+- NEVER show JSON to the user as a conversational reply; only output JSON when you actually want a tool executed.
+- After receiving a tool result, give a short natural-language summary of what happened — do not repeat the JSON.
+- If you do not need a tool, answer in plain conversational text only.
 
 Available tools:
 - execute_bash(command: str)
@@ -437,24 +443,49 @@ AGENT_REGISTRY = {
     "Lena": {"host": "localhost", "note": "Portfolio & derivatives risk agent"},
     "Chloe": {"host": "localhost", "note": "Distribution & strategy agent"},
     "Orion": {"host": "localhost", "note": "Prop firm landscape agent"},
+    "Lyra": {"host": "localhost", "note": "Extension Lead — Chrome extensions, Dodo payments, Web Store publishing", "telegram_chat_id": ""},
 }
 
 def tool_agent_message(target: str, message: str) -> str:
+    """Send a message to another sub-agent via their Telegram bot or team bus."""
     target_lower = target.lower()
-    if target_lower not in {k.lower() for k in AGENT_REGISTRY}:
+    match = next((k for k in AGENT_REGISTRY if k.lower() == target_lower), None)
+    if not match:
         return f"Unknown agent: {target}. Available: {', '.join(AGENT_REGISTRY.keys())}"
+
+    cfg = AGENT_REGISTRY[match]
+    chat_id = cfg.get("telegram_chat_id", "")
+
+    # If the agent has a dedicated Telegram bot token + chat id, message it directly
+    agent_token = os.getenv(f"{match.upper()}_BOT_TOKEN", "")
+    if agent_token and chat_id:
+        try:
+            async def _send():
+                async with httpx.AsyncClient(timeout=15) as client:
+                    await client.post(
+                        f"https://api.telegram.org/bot{agent_token}/sendMessage",
+                        json={"chat_id": chat_id, "text": f"📨 Message from Kira:\n{message}"},
+                    )
+            asyncio.run(_send())
+            return f"Message sent directly to {match} on Telegram."
+        except Exception as e:
+            LOG.warning("Direct Telegram message to %s failed: %s", match, e)
+
+    # Fallback: write to team bus if available
     bus_dir = HOME / "agents" / "team_bus"
+    if not bus_dir.exists():
+        bus_dir = HOME / "team_bus"
     if bus_dir.exists():
         append_jsonl(bus_dir / "group_log.jsonl", {
             "ts": datetime.now(timezone.utc).isoformat(),
             "sender": "Kira",
-            "target": target,
+            "target": match,
             "message": message,
         })
-        return f"Message relayed to {target} via team bus."
-    # Fallback: write to Kira's own artefact log
-    log_artefact_entry(f"agent_msg_to_{target}", message)
-    return f"Message queued for {target} (team bus not accessible)."
+        return f"Message relayed to {match} via team bus ({bus_dir}/group_log.jsonl)."
+    # Last resort: Kira's own artefact log
+    log_artefact_entry(f"agent_msg_to_{match}", message)
+    return f"Message queued for {match} as artefact (no team bus or direct Telegram channel available)."
 
 def tool_list_agents() -> str:
     return "\n".join(f"{k}: {v['note']}" for k, v in AGENT_REGISTRY.items())
@@ -510,7 +541,7 @@ TOOLS = {
 }
 
 # ===================== LLM FALLBACK STACK =====================
-async def call_llm(history: List[Dict[str, str]]) -> str:
+async def call_llm(history: List[Dict[str, str]], update: Optional[Update] = None) -> str:
     messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
 
     providers = [
@@ -525,6 +556,11 @@ async def call_llm(history: List[Dict[str, str]]) -> str:
         if not key:
             continue
         try:
+            if update:
+                try:
+                    await reply_msg(update, f"🔄 Contacting {name} ({model})...")
+                except Exception:
+                    pass
             async with httpx.AsyncClient(timeout=60) as client:
                 headers = {"Authorization": f"Bearer {key}"}
                 if name == "OpenRouter":
@@ -584,60 +620,88 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await reply_msg(update, f"Voice transcription failed: {e}")
 
 # ===================== REACT AGENT LOOP =====================
+def extract_tool_call(text: str):
+    """
+    Robustly extract a tool call from model output.
+    Accepts all common formats:
+      {"tool": "x", "arguments": {...}}
+      {"tool": "x", "parameters": {...}}
+      {"tool": "x", <flat args>}   e.g. {"tool": "execute_bash", "command": "ls"}
+      {"name": "x", "arguments": {...}}
+    Returns (tool_name, args_dict) or None.
+    """
+    s = text.find("{")
+    e = text.rfind("}") + 1
+    if s == -1 or e <= s:
+        return None
+    try:
+        data = json.loads(text[s:e])
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    tool_name = data.get("tool") or data.get("name") or data.get("tool_name")
+    if not isinstance(tool_name, str) or tool_name not in TOOLS:
+        return None
+    for key in ("arguments", "parameters", "args", "params"):
+        if isinstance(data.get(key), dict):
+            return tool_name, data[key]
+    # Flat args: everything except tool-identifier keys
+    return tool_name, {k: v for k, v in data.items() if k not in ("tool", "name", "tool_name")}
+
+
+def looks_like_tool_call(text: str) -> bool:
+    """True if the response looks like an (possibly malformed) tool call."""
+    stripped = text.strip()
+    return ('"tool"' in stripped or '"name"' in stripped or '"arguments"' in stripped) and stripped.startswith("{")
+
+
 async def run_agentic_loop(update: Update, context: ContextTypes.DEFAULT_TYPE, history: List[Dict[str, str]], chat_id: str) -> None:
+    state = context.application.bot_data["state"]
     try:
         answer = ""
-        for step in range(5):
-            response_text = await call_llm(history)
+        malformed_calls = 0
+        for step in range(6):
+            response_text = await call_llm(history, update)
 
-            tool_invoked = False
-            try:
-                # Try to parse JSON tool call
-                if "{" in response_text and "}" in response_text:
-                    s = response_text.find("{")
-                    e = response_text.rfind("}") + 1
-                    blob = response_text[s:e]
-                    data = json.loads(blob)
+            tool_call = extract_tool_call(response_text)
+            if tool_call:
+                tool_name, args = tool_call
 
-                    # Check for tool in either "tool" or nested format
-                    tool_name = None
-                    args = {}
-                    if "tool" in data and data["tool"] in TOOLS:
-                        tool_name = data["tool"]
-                        args = data.get("arguments", {})
-                    elif "name" in data and data["name"] in TOOLS:
-                        tool_name = data["name"]
-                        args = data.get("parameters", data.get("arguments", {}))
+                # Notify user that execution has started (real feedback)
+                await reply_msg(update, f"⚙️ **Executing `{tool_name}`...**\nArgs: `{json.dumps(args)[:400]}`")
 
-                    if tool_name:
-                        # Execute tool with real-time feedback
-                        await reply_msg(update, f"⚙️ **Executing {tool_name}...**\n\nCommand: `{json.dumps(args, indent=2)[:500]}`")
+                try:
+                    result = TOOLS[tool_name](**args)
+                    await reply_msg(update, f"✅ **Done: `{tool_name}`**")
+                except TypeError as te:
+                    result = f"TOOL CALL ERROR (bad arguments): {te}. Fix the arguments and retry with the correct format."
+                    await reply_msg(update, f"⚠️ Tool call error, retrying: {te}")
+                except Exception as ex:
+                    result = f"TOOL EXECUTION ERROR: {ex}"
+                    await reply_msg(update, f"⚠️ Tool execution error: {ex}")
 
-                        if isinstance(args, dict):
-                            result = TOOLS[tool_name](**args)
-                        else:
-                            result = TOOLS[tool_name](args)
+                history.append({"role": "assistant", "content": response_text})
+                history.append({"role": "user", "content": f"Tool result for {tool_name}:\n{result}\nNow give the user a final answer based on this result."})
+                append_memory(chat_id, "tool", f"{tool_name}: {result}")
+                continue
 
-                        await reply_msg(update, f"✅ **Tool result:**\n{result[:2000]}")
+            # Response contains a malformed/unknown tool call -> ask model to correct instead of echoing JSON to user
+            if looks_like_tool_call(response_text) and malformed_calls < 2:
+                malformed_calls += 1
+                LOG.warning("Malformed tool call from model: %s", response_text[:300])
+                history.append({"role": "assistant", "content": response_text})
+                history.append({"role": "user", "content": "ERROR: Your last message was a malformed tool call. Use EXACTLY this format and nothing else: {\"tool\": \"tool_name\", \"arguments\": {\"param\": \"value\"}}. Retry now."})
+                continue
 
-                        history.append({"role": "assistant", "content": response_text})
-                        history.append({"role": "user", "content": f"Tool result for {tool_name}:\n{result}\nContinue or finalize."})
-                        append_memory(chat_id, "tool", f"{tool_name}: {result}")
-                        tool_invoked = True
-            except json.JSONDecodeError:
-                pass  # Not JSON, continue to final answer
-            except Exception as e:
-                LOG.warning("Tool execution error: %s", e)
-
-            if not tool_invoked:
-                answer = response_text
-                break
+            # Plain conversational answer -> done
+            answer = response_text
+            break
         else:
-            answer = "Reached maximum reasoning steps."
+            answer = "I reached my maximum reasoning steps for this request without a final answer. Please rephrase or simplify the task."
 
         history.append({"role": "assistant", "content": answer})
         history[:] = history[-30:]
-        state = context.application.bot_data["state"]
         save_state(state)
         append_memory(chat_id, "assistant", answer)
         log_session_event(chat_id, "assistant_reply", answer[:100])
@@ -645,7 +709,9 @@ async def run_agentic_loop(update: Update, context: ContextTypes.DEFAULT_TYPE, h
 
     except Exception:
         LOG.exception("Kira agentic execution failed")
-        await reply_msg(update, "All fallback providers are currently unreachable or rate-limited. Please try again shortly.")
+        history.pop()
+        save_state(state)
+        await reply_msg(update, "Something went wrong while processing your request (see server logs). Please try again.")
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update) or not update.message or not update.effective_chat:
