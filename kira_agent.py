@@ -592,28 +592,42 @@ async def run_agentic_loop(update: Update, context: ContextTypes.DEFAULT_TYPE, h
 
             tool_invoked = False
             try:
+                # Try to parse JSON tool call
                 if "{" in response_text and "}" in response_text:
                     s = response_text.find("{")
                     e = response_text.rfind("}") + 1
                     blob = response_text[s:e]
                     data = json.loads(blob)
+
+                    # Check for tool in either "tool" or nested format
+                    tool_name = None
+                    args = {}
                     if "tool" in data and data["tool"] in TOOLS:
                         tool_name = data["tool"]
                         args = data.get("arguments", {})
+                    elif "name" in data and data["name"] in TOOLS:
+                        tool_name = data["name"]
+                        args = data.get("parameters", data.get("arguments", {}))
 
-                        await reply_msg(update, f"⚙️ Kira executing `{tool_name}`...")
+                    if tool_name:
+                        # Execute tool with real-time feedback
+                        await reply_msg(update, f"⚙️ **Executing {tool_name}...**\n\nCommand: `{json.dumps(args, indent=2)[:500]}`")
 
                         if isinstance(args, dict):
                             result = TOOLS[tool_name](**args)
                         else:
                             result = TOOLS[tool_name](args)
 
+                        await reply_msg(update, f"✅ **Tool result:**\n{result[:2000]}")
+
                         history.append({"role": "assistant", "content": response_text})
                         history.append({"role": "user", "content": f"Tool result for {tool_name}:\n{result}\nContinue or finalize."})
                         append_memory(chat_id, "tool", f"{tool_name}: {result}")
                         tool_invoked = True
-            except Exception:
-                pass
+            except json.JSONDecodeError:
+                pass  # Not JSON, continue to final answer
+            except Exception as e:
+                LOG.warning("Tool execution error: %s", e)
 
             if not tool_invoked:
                 answer = response_text
@@ -623,6 +637,7 @@ async def run_agentic_loop(update: Update, context: ContextTypes.DEFAULT_TYPE, h
 
         history.append({"role": "assistant", "content": answer})
         history[:] = history[-30:]
+        state = context.application.bot_data["state"]
         save_state(state)
         append_memory(chat_id, "assistant", answer)
         log_session_event(chat_id, "assistant_reply", answer[:100])
